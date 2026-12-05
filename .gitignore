@@ -1,0 +1,9 @@
+runs/
+tips/photos/
+*.zip
+*.mp4
+*.ts
+.env
+__pycache__/
+.DS_Store
+pack/
