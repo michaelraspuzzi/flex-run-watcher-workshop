@@ -30,6 +30,12 @@ not integrated hardware sensors.
 
 ## What did not work / limitations
 
+- Post-submission feedback identifies **test_A and test_C as prefilled-well
+  faults**. Both submitted predictions were `normal` with no alarm: two false
+  negatives. The watcher has an external well-presence interface, but no validated
+  camera prefill detector. Passing regression tests is not detection accuracy.
+  See [evaluation-feedback.md](evaluation-feedback.md). Original predictions are
+  preserved; revealed labels are not runtime inputs.
 - The low-water training run is missed by the camera checks. The pack has no
   calibrated source-volume readings; low-water/low-dye detection needs those.
 - Small clear-water prefills, subtle transfer failures, contamination and physical
