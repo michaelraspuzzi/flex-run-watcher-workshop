@@ -1,0 +1,5 @@
+run,fault,detail,alarm_s,action
+test_A,low_water,,75.3,call_human
+test_B,normal,,,none
+test_C,normal,,,none
+test_D,missing_tips,A E H,10.9,pause
