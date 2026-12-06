@@ -7,7 +7,7 @@
 
 A passive watcher for early setup faults and protocol deviations, with explicit
 unknown observations and stage-aware operator recommendations. It checks the
-selected C1 tip column, D1/D3 plate arrangement, the six-column command sequence,
+selected C1 tip column, D1/D3 plate arrangement, an explicitly selected protocol sequence,
 event freshness/identity, duplicate or interrupted commands, and failed commands.
 External measurement contracts support source sufficiency, individual tip/well
 observations, destination capacity and delivered-volume checks. They are interfaces,
@@ -22,7 +22,7 @@ not integrated hardware sensors.
 - With a one-second processing allowance, missing tips are flagged at 11.205 s,
   before aspiration at 21.863 s. Pickup already started at 10.214 s, so preventing
   pickup would require an earlier host hold.
-- 35 regression tests cover image/replay behavior and synthetic execution/sensor
+- 51 regression tests cover image/replay behavior and synthetic execution/sensor
   faults. A JSONL smoke test verifies a wrong proposed pickup gets a pause
   recommendation before dispatch.
 - Dye hue is not used for setup classification. Tests cover moderate exposure
@@ -34,9 +34,10 @@ not integrated hardware sensors.
   calibrated source-volume readings; low-water/low-dye detection needs those.
 - Small clear-water prefills, subtle transfer failures, contamination and physical
   mixing quality are not established by these views. Attached-tip inspection has
-  an external interface but no automatic video detector.
-- Twelve-column recordings use a different transfer strategy from the supplied
-  protocol. Exact sequence checks abstain for that unspecified version.
+  a per-channel template prototype, but no validated camera/pose calibration.
+- Explicit profiles support the supplied six/twelve-column protocol. The recorded
+  twelve-column variant matches an opt-in reconstructed candidate; that candidate
+  is diagnostic only until its original protocol is confirmed.
 - New lighting requires real validation; synthetic gain changes do not simulate
   all glare/shadows. Current coordinates assume the default robot camera.
 - Recommendations do not pause or move the robot. The host owns execution,
@@ -59,5 +60,6 @@ layouts are also discovered automatically. Results are written under this team's
 ignored `results/` directory. Hand the CSV to the host separately; no recordings
 or prediction outputs are included in this contribution.
 
-Without the pack, 17 non-image tests can run; the image/replay test class is
-explicitly skipped. See README.md for input contracts and rationale.
+Data-dependent tests are explicitly skipped without the pack. See README.md for
+input contracts, [LIVE.md](LIVE.md) for host handoff and
+[extensions.md](extensions.md) for the new profiles, height adapter and video study.

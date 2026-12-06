@@ -17,7 +17,9 @@ import time
 
 import cv2
 import numpy as np
-from detection_plan import DetectionPlan
+from detection_plan import DetectionPlan, expected_steps
+from protocol_profiles import CURRENT, PROFILES, select_profile
+from liquid_height import to_source_reading
 from response_policy import recommend
 
 ROOT = Path(__file__).resolve().parent
@@ -76,16 +78,18 @@ def number(value, name):
     return x
 
 
-def budget(columns):
-    """Peak withdrawal by source, including 20 uL/channel returned each trip.
-
-    Dead volume must be supplied separately by a calibrated measurement.
-    """
-    if columns not in (6, 12):
-        raise ValueError("columns must be 6 or 12")
-    return {"water_2": (columns - 1 if columns == 6 else 6) * 8 * 200 + 160,
-            **({"water_3": 5 * 8 * 200 + 160} if columns == 12 else {}),
-            "dye": 8 * 400}
+def budget(columns, profile_id=CURRENT, allow_candidate=False):
+    """Conservative withdrawals: no credit for unmeasured future blowout returns."""
+    profile = select_profile(columns, profile_id, allow_candidate)
+    if profile is None:
+        return {}
+    sources = {"A1": "dye", "A2": "water_2", "A3": "water_3"}
+    result = {}
+    for step in expected_steps(columns, None, profile):
+        if step["command"] == "aspirate" and step["labware"] == "Dye and water":
+            source = sources[step["well"]]
+            result[source] = result.get(source, 0) + step["volume_ul"] * 8
+    return result
 
 
 class Vision:
@@ -160,16 +164,17 @@ class Vision:
 
 
 class Watcher:
-    def __init__(self, name, columns=6, tip_column=None, vision=None, processing_delay_s=1.0):
+    def __init__(self, name, columns=6, tip_column=None, vision=None, processing_delay_s=1.0,
+                 profile_id=None, allow_candidate=False):
         self.name, self.columns, self.tip_column = name, columns, tip_column
-        self.requirements = budget(columns)
+        self.detector = DetectionPlan(name, columns, tip_column, profile_id, allow_candidate)
+        self.requirements = budget(columns, self.detector.profile.id, allow_candidate) if self.detector.profile else {}
         self.vision = vision or Vision()
         self.delay = number(processing_delay_s, "processing delay")
         if self.delay < 0:
             raise ValueError("processing delay cannot be negative")
         self.last_t = -math.inf
         self.stage = "preflight"
-        self.detector = DetectionPlan(name, columns, tip_column)
         self.reviews = []
         self.observations, self.alarms, self.gates = [], [], []
         self.source_verified = set()
@@ -219,6 +224,17 @@ class Watcher:
         self.flush(t)
         self.last_t = t
         kind = event["type"]
+        if kind == "liquid_height":
+            converted, reason = to_source_reading(event)
+            if converted is None:
+                self.observe(t, "liquid_height", "not_observable", {"reason": reason})
+                return
+            for check, status, evidence, fault, detail in self.detector.consume(converted, t):
+                self.observe(t, check, status, {**evidence, "height_measurement": converted}, fault, detail)
+            return
+        if kind == "tip_inspection":
+            self.inspect_tips(event, t)
+            return
         for observation in self.detector.consume(event, t):
             self.observe(t, *observation)
         if kind in ("proposed_step", "run_end", "protocol_config", "deck_observation", "source_reading", "transfer_measurement", "destination_measurement"):
@@ -265,6 +281,9 @@ class Watcher:
                 self.observe(t, "door", "fault_detected", {"door": "open"}, "other")
             # tip_detected=True deliberately never certifies eight attached tips.
         elif kind == "source_measurement":
+            if not self.detector.profile or not self.detector.profile.approved_basis:
+                self.observe(t, "source_measurement", "not_observable", {"reason": "Source budget requires a confirmed protocol profile."})
+                return
             source = event["source"]
             if source not in self.requirements:
                 raise ValueError(f"Unexpected source {source}")
@@ -312,6 +331,36 @@ class Watcher:
         else:
             raise ValueError(f"Unknown event type: {kind}")
 
+    def inspect_tips(self, event, t):
+        """Trusted host result for a completed pickup, with explicit unknown rows."""
+        self.detector.tips_verified = False
+        pickup = next((c for c in reversed(self.detector.completed) if c["command"] == "pickUpTip"), None)
+        observed = event.get("observed_at_s")
+        evidence = {k: event.get(k) for k in ("sensor", "validation_id", "pickup_command_id", "channels")}
+        reason = None
+        if event.get("validated") is not True or not event.get("validation_id") or not event.get("sensor"):
+            reason = "Tip inspection requires validated camera/pose/lighting evidence."
+        elif event.get("clock_verified") is not True or observed is None:
+            reason = "Video-to-run clock alignment and observation timestamp must be verified."
+        elif not pickup or pickup.get("command_id") != event.get("pickup_command_id") or observed < pickup["end_s"]:
+            reason = "Inspection is not tied to the latest completed pickup."
+        elif any(c["command"] == "dropTip" and c["t_s"] >= pickup["end_s"] for c in self.detector.completed):
+            reason = "Tip state changed after the inspected frame."
+        elif self.detector.current and self.detector.current["command"] in ("dropTip", "pickUpTip"):
+            reason = "Tip attachment is currently changing."
+        states = event.get("channels", {})
+        if set(states) != set(ROWS) or any(v not in ("present", "absent", "unobservable") for v in states.values()):
+            reason = "All eight channel states must be explicit: present, absent or unobservable."
+        if reason:
+            self.observe(t, "attached_tips", "not_observable", {**evidence, "reason": reason})
+            return
+        absent = [r for r in ROWS if states[r] == "absent"]
+        unknown = [r for r in ROWS if states[r] == "unobservable"]
+        self.detector.tips_verified = not absent and not unknown
+        evidence.update(absent_rows=absent, unobservable_rows=unknown, scope="Attachment only; seating seal, sterility and delivered volume unverified.")
+        self.observe(t, "attached_tips", "fault_detected" if absent else "not_observable" if unknown else "verified_ok",
+                     evidence, ("tip_miss" if len(absent) == 8 else "missing_tips") if absent else None, " ".join(absent))
+
     def report(self):
         self.flush(math.inf)
         first = self.alarms[0] if self.alarms else {
@@ -331,7 +380,7 @@ class Watcher:
                 "review_recommendations": self.reviews, "detection_coverage": self.detector.coverage(),
                 "execution_context": self.detector.context(),
                 "capability_limits": LIMITS, "verified_source_measurements": sorted(self.source_verified),
-                "source_peak_withdrawal_ul": self.requirements,
+                "source_conservative_withdrawal_ul": self.requirements,
                 "photo_compute_ms": self.compute_ms,
                 "note": "CSV normal means no detected fault, not proof of a fault-free run. No robot actions are executed."}
 
@@ -356,10 +405,10 @@ def replay_events(run):
     return sorted(events, key=lambda e: e["t_s"])
 
 
-def replay(run, vision, delay):
+def replay(run, vision, delay, profile_id=None, allow_candidate=False):
     # Never pass labels or recorded outcome into the detector.
     info = run["info"]
-    w = Watcher(run["name"], info.get("columns", 6), info.get("tip_column_used"), vision, delay)
+    w = Watcher(run["name"], info.get("columns", 6), info.get("tip_column_used"), vision, delay, profile_id, allow_candidate)
     for event in replay_events(run):
         w.feed(event)
     report = w.report()
@@ -384,13 +433,18 @@ def main():
     parser.add_argument("--name", default="live")
     parser.add_argument("--columns", type=int, default=6, choices=[6, 12])
     parser.add_argument("--tip-column", type=int)
+    parser.add_argument("--run", help="Replay only this run directory")
+    parser.add_argument("--profile", choices=sorted(PROFILES), help="Explicit protocol selection; never inferred from observed commands")
+    parser.add_argument("--allow-candidate-profile", action="store_true", help="Permit diagnostic replay of an unconfirmed profile")
     args = parser.parse_args()
+    if args.allow_candidate_profile and args.events:
+        parser.error("Candidate profiles are for offline diagnostic replay only")
     if not (PACK / "runs").is_dir() or not (PACK / "tips/grid_C1_zoom.json").is_file():
         parser.error("Workshop data not found. Set FLEX_WATCHER_PACK to the directory containing runs/ and tips/.")
     args.out.mkdir(parents=True, exist_ok=True)
     vision = Vision()
     if args.events:
-        watcher = Watcher(args.name, args.columns, args.tip_column, vision, args.delay)
+        watcher = Watcher(args.name, args.columns, args.tip_column, vision, args.delay, args.profile)
         stream = sys.stdin if args.events == "-" else open(args.events, encoding="utf-8")
         for line in stream:
             if not line.strip():
@@ -408,7 +462,8 @@ def main():
         reports = {args.name: watcher.report()}
         print(json.dumps({"type": "final_report", "report": reports[args.name]}), flush=True)
     else:
-        reports = {n: replay(load_run(n), vision, args.delay) for n in run_names()}
+        reports = {n: replay(load_run(n), vision, args.delay, args.profile, args.allow_candidate_profile)
+                   for n in ([args.run] if args.run else run_names())}
     (args.out / "evidence.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
     with (args.out / "early_runs.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=["run", "fault", "detail", "alarm_s", "action"], extrasaction="ignore")

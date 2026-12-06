@@ -7,16 +7,15 @@ and OpenCV. Detector logic is in `detection_plan.py`; response policy is in
 
 ## Supported execution profile
 
-Exact sequence comparison currently supports the supplied six-column wet protocol,
+Exact sequence comparison supports the supplied six/twelve-column wet protocol,
 copy enabled, two mix repetitions and the specified tip column. It independently
 encodes that protocol's operations. It checks well, labware, volume and order,
 including mixing's aspirate/dispense pairs and reverse-order copying.
 
-The recorded twelve-column normal run uses 200-uL individual water transfers,
-unlike the batched strategy in the supplied protocol. An approved versioned
-reference for that run is absent. Exact sequence/remaining-budget checks therefore
-abstain for twelve columns rather than inferring an expected plan from the observed
-run. The original camera checks and initial budget interface remain available.
+Twelve columns require explicit profile selection. The recorded twelve-column run
+uses individual water transfers and three mix repetitions. An opt-in reconstructed
+profile supports diagnostic replay, but cannot certify an approved sequence or
+raise profile-dependent fault alarms. See [extensions.md](extensions.md).
 
 The initial columns/tip-column configuration must come from the host's approved
 run specification. The offline pack provides only info.json for those parameters;
@@ -71,8 +70,8 @@ interfaces remain available. They do not replace the newer remaining-source or
 independent delivered-volume checks.
 
 `source_reading` conservatively sums future withdrawals from its source, without
-crediting future unmeasured returns. Its requirement can therefore exceed the
-initial-budget peak by the returned extras. Dead volume and uncertainty are
+crediting future unmeasured returns. The initial budget now uses the same
+conservative rule. Dead volume and uncertainty are
 additional. Re-read after an intervening operation rather than carrying a stale
 reading forward. There is no continuously measured liquid ledger without input.
 
@@ -92,7 +91,7 @@ unchanged.
 Current coverage includes command sequence and metadata checks, command ambiguity,
 freshness checks where metadata exists, narrow preflight vision, door/errors,
 and validated external-measurement interfaces. It does not include a general
-labware classifier, automatic video tip-attachment detector, physical bubble/
+labware classifier, validated automatic video tip-attachment detector, physical bubble/
 mixing/contamination/spill detector, absent-stream watchdog, general out-of-domain
 classifier, physical stop acknowledgment, or autonomous recovery.
 

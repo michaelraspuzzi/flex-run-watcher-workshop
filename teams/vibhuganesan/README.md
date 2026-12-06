@@ -26,8 +26,10 @@ are discovered automatically when the variable is unset.
 timing and capability limits. Both are generated locally and ignored by git.
 The pinned requirements reflect the tested Python 3.12 environment.
 
-35 tests pass with the workshop pack. Without data, 17 non-image tests run and
-the image/replay class is explicitly skipped. The original workshop data is unchanged.
+51 tests pass with the workshop pack. Data-dependent tests skip when it is absent.
+The original workshop data is unchanged. For the live round, start with
+[LIVE.md](LIVE.md); new profile, height and video capabilities are described in
+[extensions.md](extensions.md).
 
 ## What is implemented
 
@@ -85,10 +87,11 @@ examples used to inspect thresholds, not an independent accuracy estimate.
 
 ## Measured liquid budget
 
-For six columns, peak required withdrawal is 8160 uL from water trough 2 and
-3200 uL from dye. Water includes the 160 uL temporarily aspirated and returned
-across eight channels. For twelve columns: 9760 uL water trough 2, 8160 uL water
-trough 3 and 3200 uL dye. Add calibrated inaccessible/dead volume.
+For the supplied profile, conservative withdrawal is 8320 uL from water trough 2
+and 3200 uL from dye for six columns. For twelve columns: 9920 uL water trough 2,
+8320 uL water trough 3 and 3200 uL dye. Add calibrated inaccessible/dead volume.
+Both initial and remaining budgets now sum withdrawals without crediting future
+unmeasured blowout returns. This intentionally replaces the earlier nominal peak.
 
 An initial measurement must include uncertainty, dead volume, provenance and a
 calibration flag. If its upper bound is below the requirement, raise low_water

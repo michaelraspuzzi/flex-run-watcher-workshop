@@ -111,12 +111,12 @@ class WatcherTests(unittest.TestCase):
         p = w.report()["prediction"]
         self.assertEqual((p["fault"], p["action"], p["alarm_s"]), ("low_water", "pause", 1))
 
-    def test_budget_accounts_for_peak_and_twelve_column_sources(self):
-        self.assertEqual(budget(6), {"water_2": 8160, "dye": 3200})
-        self.assertEqual(budget(12), {"water_2": 9760, "water_3": 8160, "dye": 3200})
+    def test_budget_does_not_credit_unmeasured_returns(self):
+        self.assertEqual(budget(6), {"water_2": 8320, "dye": 3200})
+        self.assertEqual(budget(12), {"water_2": 9920, "water_3": 8320, "dye": 3200})
 
     def test_unmeasured_or_uncertain_source_is_not_certified(self):
-        for measurement in (self.measurement(calibrated=False), self.measurement(volume_ul=8660, uncertainty_ul=100)):
+        for measurement in (self.measurement(calibrated=False), self.measurement(volume_ul=8820, uncertainty_ul=100)):
             w = self.watcher()
             w.feed(measurement)
             self.assertFalse(w.alarms)

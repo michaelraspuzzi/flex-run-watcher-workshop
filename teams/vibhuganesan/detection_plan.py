@@ -4,6 +4,7 @@ Plan is independently encoded from the workshop serial_dilution.py (wet, copy on
 two mix repetitions), not reconstructed from observed commands or fault labels.
 """
 import math
+from protocol_profiles import CURRENT, PROFILES, select_profile
 
 LIQUID = {"aspirate", "dispense", "blowout", "mix"}
 CORE = LIQUID | {"pickUpTip", "dropTip"}
@@ -21,25 +22,29 @@ def finite(x):
     return value
 
 
-def expected_steps(columns, tip_column):
+def expected_steps(columns, tip_column, profile=None):
+    profile = profile or PROFILES[CURRENT]
     plan = []
     rack = ("C1", "B1", "A1")[(tip_column - 1) // 12] if tip_column else None
     tip = f"A{(tip_column - 1) % 12 + 1}" if tip_column else None
     def add(command, labware, well, volume=None, **extra):
         plan.append(dict(command=command, labware=labware, well=well, volume_ul=volume, **extra))
     def mix(well):
-        for _ in range(2):
+        for _ in range(profile.mix_reps):
             add("aspirate", "Dilution plate", well, 150)
             add("dispense", "Dilution plate", well, 150)
     add("pickUpTip", f"Tips {rack}" if rack else None, tip)
     targets = list(range(2, columns + 1))
-    for k in range(0, len(targets), 3):
-        batch = targets[k:k+3]
+    for k in range(0, len(targets), profile.water_batch):
+        batch = targets[k:k+profile.water_batch]
         src = "A2" if batch[0] <= 7 else "A3"
-        add("aspirate", "Dye and water", src, 200 * len(batch) + 20)
+        add("aspirate", "Dye and water", src, 200 * len(batch) + profile.extra_ul)
         for col in batch:
             add("dispense", "Dilution plate", f"A{col}", 200)
-        add("blowout", "Dye and water", src, returned_ul=160)
+        if profile.water_blowout == "source":
+            add("blowout", "Dye and water", src)
+        else:
+            add("blowout", "Dilution plate", f"A{batch[-1]}")
     add("aspirate", "Dye and water", "A1", 400)
     add("dispense", "Dilution plate", "A1", 400)
     mix("A1")
@@ -60,15 +65,13 @@ def expected_steps(columns, tip_column):
 
 
 class DetectionPlan:
-    def __init__(self, run, columns, tip_column):
+    def __init__(self, run, columns, tip_column, profile_id=None, allow_candidate=False):
         if tip_column is not None and (type(tip_column) is not int or not 1 <= tip_column <= 36):
             raise ValueError("tip_column must be 1..36")
         self.run, self.columns, self.tip_column = run, columns, tip_column
-        self.plan = expected_steps(columns, tip_column)
-        # Recorded twelve-column runs use a different water-transfer strategy
-        # from the supplied protocol. Do not silently learn expected steps from
-        # that recording or mistake the unspecified version for a physical fault.
-        self.index, self.sequence_valid = 0, columns == 6
+        self.profile = select_profile(columns, profile_id, allow_candidate)
+        self.plan = expected_steps(columns, tip_column, self.profile) if self.profile else []
+        self.index, self.sequence_valid = 0, self.profile is not None
         self.profile_reported = False
         self.phase = "preflight"
         self.uncertain = False
@@ -83,6 +86,10 @@ class DetectionPlan:
 
     def context(self):
         return {"phase": self.phase, "execution_uncertain": self.uncertain,
+                "protocol_profile": self.profile.describe() if self.profile else None,
+                "sequence_comparison": {"valid": self.sequence_valid, "matched_operations": self.index,
+                                        "expected_operations": len(self.plan),
+                                        "diagnostic_only": bool(self.profile and not self.profile.approved_basis)},
                 "current_command": dict(self.current) if self.current else None,
                 "last_completed_command": self.completed[-1] if self.completed else None,
                 "potentially_affected_wells": sorted(self.touched),
@@ -109,11 +116,17 @@ class DetectionPlan:
         """Yield (check, status, evidence, fault, detail). Missing evidence is not a fault."""
         out = []
         def emit(check, status, evidence, fault=None, detail=""):
+            if self.profile and not self.profile.approved_basis and check in (
+                    "command_sequence", "protocol_config", "incomplete_run", "remaining_source", "destination_measurement"):
+                evidence = {**evidence, "candidate_result": status, "profile": self.profile.id,
+                            "reason": "Diagnostic comparison to an unconfirmed recorded protocol; not an approved expectation.",
+                            "diagnostic_evidence": evidence}
+                status, fault = "not_observable", None
             out.append((check, status, evidence, fault, detail))
         kind = e["type"]
-        if self.columns == 12 and not self.profile_reported:
+        if (not self.profile or not self.profile.approved_basis) and not self.profile_reported:
             self.profile_reported = True
-            emit("protocol_profile", "not_observable", {"reason": "Recorded twelve-column protocol version is not specified; exact sequence and remaining-budget checks disabled."})
+            emit("protocol_profile", "not_observable", {"reason": "No confirmed protocol profile selected. Candidate comparisons, if enabled, are diagnostic only."})
         if kind in ("step_start", "proposed_step"):
             command = e["command"]
             if kind == "step_start":
@@ -185,7 +198,13 @@ class DetectionPlan:
                 self.uncertain = True
                 emit("incomplete_run", "fault_detected", {"reason": "Run ended with unfinished or missing operations."}, "other")
         elif kind == "protocol_config":
-            expected = {"columns": self.columns, "tip_column": self.tip_column, "dry_test": False, "copy_step": True, "mix_reps": 2}
+            if not self.profile:
+                emit("protocol_config", "not_observable", {"reason": "Select a confirmed protocol profile first."})
+                return out
+            expected = {"columns": self.columns, "tip_column": self.tip_column, "dry_test": False, "copy_step": True, "mix_reps": self.profile.mix_reps}
+            if "profile_id" in e and e["profile_id"] != self.profile.id:
+                emit("protocol_config", "fault_detected", {"reason": "Host profile identity differs from selected profile.", "expected": self.profile.id, "actual": e["profile_id"]}, "other")
+                return out
             actual = e.get("parameters", {})
             missing = [k for k in expected if k not in actual]
             mismatch = [k for k in expected if k in actual and expected[k] is not None and actual[k] != expected[k]]
@@ -213,6 +232,8 @@ class DetectionPlan:
         elif kind == "source_reading":
             if e.get("calibrated") is not True or not e.get("sensor") or not self.sequence_valid or self.current:
                 emit("remaining_source", "not_observable", {"reason": "Requires calibrated reading, valid sequence and no in-flight command."})
+            elif "observed_at_s" in e and any(c["command"] in LIQUID and c["end_s"] > float(e["observed_at_s"]) for c in self.completed):
+                emit("remaining_source", "not_observable", {"reason": "Liquid handling occurred after this measurement; acquire a fresh reading at the held command position."})
             else:
                 source = e["source"]
                 well = {"water_2": "A2", "water_3": "A3", "dye": "A1"}.get(source)
@@ -274,10 +295,10 @@ class DetectionPlan:
             "D02_D03": "external validated deck identity/pose input; automatic broad classifier unavailable",
             "D04_E01_E03_E05": "approved wet-protocol command sequence; physical identity/mixing/outcome not verified",
             "T01_T02": "implemented: C1 rack occupancy",
-            "T03": "external attachment input only; automated video inspection unavailable",
+            "T03": "per-channel video prototype and validated external attachment input; real video calibration/validation pending",
             "T04_E02": "external delivered-volume measurements; leak/blockage cause unresolved",
             "T05_L03_E04": "not observable: tip cleanliness, reagent identity and invisible carryover; gross spill detector unavailable",
-            "L01": "calibrated initial-source input; no recorded readings",
+            "L01": "calibrated volume/height input; no recorded readings or integrated live sensor",
             "L02": "fresh remaining-source reading plus valid command position; no recorded readings",
             "L04": "external well-presence input; clear prefills not camera-verified",
             "L05": "calibrated destination input; no recorded readings",
